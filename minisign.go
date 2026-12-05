@@ -2,6 +2,7 @@ package minisign
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"hash"
@@ -10,15 +11,19 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jedisct1/go-minisign/internal/slhdsa"
 	"golang.org/x/crypto/blake2b"
 )
 
 var (
 	algEd25519       = [2]byte{'E', 'd'}
 	algEd25519Hashed = [2]byte{'E', 'D'}
+	algSLHDSA        = [2]byte{'S', 'L'}
 )
 
-// PublicKey is a minisign public key.
+const slhdsaContext = "minisign"
+
+// PublicKey is a minisign public key, either Ed25519 ("Ed") or SLH-DSA ("SL").
 type PublicKey struct {
 	SignatureAlgorithm [2]byte
 	KeyId              [8]byte
@@ -28,12 +33,14 @@ type PublicKey struct {
 // Signature is a decoded minisign signature file.
 type Signature struct {
 	UntrustedComment string
-	// SignatureAlgorithm is "Ed" for legacy Ed25519 signatures, and "ED" when Ed25519 signs a BLAKE2b hash of the message.
+	// SignatureAlgorithm is "Ed" for legacy Ed25519 signatures, "ED" when Ed25519 signs a BLAKE2b hash of the message, and "SL" for SLH-DSA.
 	SignatureAlgorithm [2]byte
 	KeyId              [8]byte
-	Signature          [64]byte
-	TrustedComment     string
+	// Signature is 64 bytes long for Ed25519, and 7856 bytes long for SLH-DSA.
+	Signature      []byte
+	TrustedComment string
 	// GlobalSignature signs the trusted comment.
+	// SLH-DSA signatures don't have one, since they already cover it.
 	GlobalSignature [64]byte
 }
 
@@ -64,26 +71,40 @@ func trimCarriageReturn(input string) string {
 	return strings.TrimRight(input, "\r")
 }
 
-// DecodeSignature parses a .minisig file.
+// DecodeSignature parses a .minisig or .minisig2 file.
+// SLH-DSA signatures only have three lines.
 func DecodeSignature(in string) (Signature, error) {
 	var signature Signature
 	lines := strings.SplitN(in, "\n", 4)
-	if len(lines) < 4 {
+	if len(lines) < 3 {
 		return signature, errors.New("minisign: incomplete encoded signature")
 	}
 	signature.UntrustedComment = trimCarriageReturn(lines[0])
 	bin1, err := base64.StdEncoding.DecodeString(lines[1])
-	if err != nil || len(bin1) != 74 {
-		return signature, errors.New("minisign: invalid encoded signature")
-	}
-	signature.TrustedComment = trimCarriageReturn(lines[2])
-	bin2, err := base64.StdEncoding.DecodeString(lines[3])
-	if err != nil || len(bin2) != 64 {
+	if err != nil || len(bin1) < 10 {
 		return signature, errors.New("minisign: invalid encoded signature")
 	}
 	copy(signature.SignatureAlgorithm[:], bin1[0:2])
 	copy(signature.KeyId[:], bin1[2:10])
-	copy(signature.Signature[:], bin1[10:74])
+	signature.Signature = bin1[10:]
+	signatureLen := ed25519.SignatureSize
+	if signature.SignatureAlgorithm == algSLHDSA {
+		signatureLen = slhdsa.SignatureSize
+	}
+	if len(signature.Signature) != signatureLen {
+		return signature, errors.New("minisign: invalid encoded signature")
+	}
+	signature.TrustedComment = trimCarriageReturn(lines[2])
+	if signature.SignatureAlgorithm == algSLHDSA {
+		return signature, nil
+	}
+	if len(lines) < 4 {
+		return signature, errors.New("minisign: incomplete encoded signature")
+	}
+	bin2, err := base64.StdEncoding.DecodeString(lines[3])
+	if err != nil || len(bin2) != ed25519.SignatureSize {
+		return signature, errors.New("minisign: invalid encoded signature")
+	}
 	copy(signature.GlobalSignature[:], bin2)
 	return signature, nil
 }
@@ -115,6 +136,8 @@ type message func(signatureAlgorithm [2]byte) ([]byte, error)
 
 func newMessageHash(signatureAlgorithm [2]byte) hash.Hash {
 	switch signatureAlgorithm {
+	case algSLHDSA:
+		return sha256.New()
 	case algEd25519Hashed:
 		h, _ := blake2b.New512(nil)
 		return h
@@ -157,6 +180,10 @@ func (publicKey *PublicKey) checkSignature(signature *Signature) error {
 		if publicKey.SignatureAlgorithm != algEd25519 {
 			return errors.New("minisign: this is an Ed25519 signature, but the public key isn't an Ed25519 key")
 		}
+	case algSLHDSA:
+		if publicKey.SignatureAlgorithm != algSLHDSA {
+			return errors.New("minisign: this is an SLH-DSA signature, but the public key isn't an SLH-DSA key")
+		}
 	default:
 		return errors.New("minisign: unsupported signature algorithm")
 	}
@@ -178,10 +205,16 @@ func (publicKey *PublicKey) verify(msg message, signature Signature) error {
 		return err
 	}
 	trustedComment := []byte(signature.TrustedComment[len(trustedPrefix):])
-	if !ed25519.Verify(publicKey.PublicKey[:], signed, signature.Signature[:]) {
+	if signature.SignatureAlgorithm == algSLHDSA {
+		if !slhdsa.Verify(publicKey.PublicKey[:], slices.Concat(signed, trustedComment), []byte(slhdsaContext), signature.Signature) {
+			return errors.New("minisign: invalid signature")
+		}
+		return nil
+	}
+	if !ed25519.Verify(publicKey.PublicKey[:], signed, signature.Signature) {
 		return errors.New("minisign: invalid signature")
 	}
-	if !ed25519.Verify(publicKey.PublicKey[:], slices.Concat(signature.Signature[:], trustedComment), signature.GlobalSignature[:]) {
+	if !ed25519.Verify(publicKey.PublicKey[:], slices.Concat(signature.Signature, trustedComment), signature.GlobalSignature[:]) {
 		return errors.New("minisign: invalid global signature")
 	}
 	return nil

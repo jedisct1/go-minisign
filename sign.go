@@ -302,17 +302,14 @@ func (sk *PrivateKey) sign(msg message, fileName string, opts SignOptions) (Sign
 	sig.SignatureAlgorithm = signatureAlgorithm
 
 	edSK := ed25519.PrivateKey(sk.SecretKey[:])
-	copy(sig.Signature[:], ed25519.Sign(edSK, signed))
-	copy(sig.GlobalSignature[:], ed25519.Sign(edSK, slices.Concat(sig.Signature[:], []byte(trusted))))
+	sig.Signature = ed25519.Sign(edSK, signed)
+	copy(sig.GlobalSignature[:], ed25519.Sign(edSK, slices.Concat(sig.Signature, []byte(trusted))))
 	return sig, nil
 }
 
-// Encode serializes the signature into the textual minisign .minisig format.
+// Encode serializes the signature into the textual minisign format (.minisig, or .minisig2 for SLH-DSA).
 func (sig Signature) Encode() []byte {
-	bin1 := make([]byte, 0, 74)
-	bin1 = append(bin1, sig.SignatureAlgorithm[:]...)
-	bin1 = append(bin1, sig.KeyId[:]...)
-	bin1 = append(bin1, sig.Signature[:]...)
+	bin1 := slices.Concat(sig.SignatureAlgorithm[:], sig.KeyId[:], sig.Signature)
 
 	untrusted := sig.UntrustedComment
 	if untrusted == "" {
@@ -332,8 +329,10 @@ func (sig Signature) Encode() []byte {
 	buf.WriteByte('\n')
 	buf.WriteString(trusted)
 	buf.WriteByte('\n')
-	buf.WriteString(base64.StdEncoding.EncodeToString(sig.GlobalSignature[:]))
-	buf.WriteByte('\n')
+	if sig.SignatureAlgorithm != algSLHDSA {
+		buf.WriteString(base64.StdEncoding.EncodeToString(sig.GlobalSignature[:]))
+		buf.WriteByte('\n')
+	}
 	return buf.Bytes()
 }
 
