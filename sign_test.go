@@ -181,6 +181,26 @@ func TestSignRejectsOverlongTrustedComment(t *testing.T) {
 	}
 }
 
+func TestIsPrintable(t *testing.T) {
+	for s, want := range map[string]bool{
+		"timestamp:1\tfile:x":    true,
+		"café.tar.gz":            true,
+		"日本語":                    true,
+		"emoji \U0001F600":       true,
+		"bell\x07":               false,
+		"del\x7f":                false,
+		"next line \u0085":       false,
+		"invalid \xff":           false,
+		"truncated \xc3":         false,
+		"overlong \xc0\xaf":      false,
+		"surrogate \xed\xa0\x80": false,
+	} {
+		if got := isPrintable(s); got != want {
+			t.Errorf("isPrintable(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
 func TestSignFileStreamHashedInterop(t *testing.T) {
 	bin, err := exec.LookPath("minisign")
 	if err != nil {

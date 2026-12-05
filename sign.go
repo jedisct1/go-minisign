@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/scrypt"
@@ -195,15 +197,13 @@ func (sk *PrivateKey) Wipe() {
 	clear(sk.KeyId[:])
 }
 
-// isPrintable matches the C reference's is_printable so that trusted comments
-// we emit are accepted when read back.
+// isPrintable matches minisign's own check, so that trusted comments we write can be read back.
 func isPrintable(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '\t' {
-			continue
-		}
-		if c < 0x20 || c >= 0x7f {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r != '\t' && unicode.IsControl(r) {
 			return false
 		}
 	}
