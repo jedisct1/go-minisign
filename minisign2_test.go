@@ -1,8 +1,10 @@
 package minisign
 
 import (
+	"bytes"
 	"encoding/base64"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,6 +98,9 @@ func TestDecodeRejectsBadSLHDSAInput(t *testing.T) {
 	if _, err := DecodeSignature(editPayload(string(encoded), func(b []byte) []byte { return b[:len(b)-1] })); err == nil {
 		t.Error("truncated signature accepted")
 	}
+	if _, err := DecodePrivateKey(editPayload(testSLHDSAUnencryptedSK, func(b []byte) []byte { b[100] ^= 1; return b })); err == nil {
+		t.Error("damaged secret key accepted")
+	}
 }
 
 func TestVerifyRejectsMismatchedAlgorithms(t *testing.T) {
@@ -127,5 +132,129 @@ func TestVerifyRejectsMismatchedAlgorithms(t *testing.T) {
 	ed25519Sig.KeyId = slhdsaPK.KeyId
 	if _, err := slhdsaPK.Verify([]byte("test"), ed25519Sig); err == nil || !strings.Contains(err.Error(), "Ed25519 signature") {
 		t.Fatalf("got %v, want an algorithm mismatch", err)
+	}
+}
+
+func TestDecryptSLHDSAKey(t *testing.T) {
+	t.Parallel()
+	sk, err := DecodePrivateKey(testSLHDSAEncryptedSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sk.Decrypt(testEncryptedPassphrase); err != nil {
+		t.Fatal(err)
+	}
+	pk, err := DecodePublicKey(testSLHDSAEncryptedPK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sk.PublicKey() != pk {
+		t.Fatal("derived public key does not match")
+	}
+}
+
+func TestSignFileSLHDSA(t *testing.T) {
+	t.Parallel()
+	sk, err := DecodePrivateKey(testSLHDSAUnencryptedSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := strings.Repeat("the quick brown fox\n", 4096)
+	// The default trusted comment has the file name in it, which can be any UTF-8.
+	sig, err := sk.SignFile(writeTestFile(t, t.TempDir(), "renard-ö.txt", data), SignOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encoded := string(sig.Encode())
+	lines := strings.Split(encoded, "\n")
+	if len(lines) != 4 || lines[3] != "" {
+		t.Fatalf("got %q, want three lines", encoded)
+	}
+	if want := "untrusted comment: signature from minisign2 secret key"; lines[0] != want {
+		t.Errorf("untrusted comment = %q, want %q", lines[0], want)
+	}
+	if !strings.HasSuffix(lines[2], "\tfile:renard-ö.txt\thashed") {
+		t.Errorf("trusted comment = %q, want the file name and hashed", lines[2])
+	}
+
+	parsed, err := DecodeSignature(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := DecodePublicKey(testSLHDSAUnencryptedPK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := pk.Verify([]byte(data), parsed); !ok {
+		t.Fatal(err)
+	}
+}
+
+func TestInteropSLHDSACLI(t *testing.T) {
+	t.Parallel()
+	type cli struct{ name, bin, sigFlag string }
+	var clis []cli
+	for _, c := range []cli{{name: "minisign", sigFlag: "-x"}, {name: "minizign", sigFlag: "-o"}} {
+		bin, err := exec.LookPath(c.name)
+		if err != nil {
+			t.Logf("%s isn't installed", c.name)
+			continue
+		}
+		if usage, _ := exec.Command(bin, "-h").CombinedOutput(); !bytes.Contains(usage, []byte("SLH-DSA")) {
+			t.Logf("%s is too old to support SLH-DSA", c.name)
+			continue
+		}
+		c.bin = bin
+		clis = append(clis, c)
+	}
+	if len(clis) == 0 {
+		t.Skip("no command-line tool to test with")
+	}
+
+	dir := t.TempDir()
+	sk, err := DecodePrivateKey(testSLHDSAUnencryptedSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := sk.PublicKey()
+	skPath := writeTestFile(t, dir, "minisign2.key", testSLHDSAUnencryptedSK)
+	pkPath := writeTestFile(t, dir, "minisign2.pub", testSLHDSAUnencryptedPK)
+
+	// Non-ASCII text and the longest comments we accept must be readable, even with CRLF line endings.
+	msgPath := writeTestFile(t, dir, "from-gö.txt", "signed by go-minisign")
+	sig, err := sk.SignFile(msgPath, SignOptions{
+		UntrustedComment: strings.Repeat("u", untrustedCommentMaxLen),
+		TrustedComment:   strings.Repeat("ö", trustedCommentMaxLen/2),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigPath := writeTestFile(t, dir, "from-gö.txt.minisig2", strings.ReplaceAll(string(sig.Encode()), "\n", "\r\n"))
+
+	for _, c := range clis {
+		t.Run(c.name, func(t *testing.T) {
+			run := func(args ...string) {
+				t.Helper()
+				if out, err := exec.Command(c.bin, args...).CombinedOutput(); err != nil {
+					t.Fatalf("%s %s: %v\n%s", c.name, strings.Join(args, " "), err, out)
+				}
+			}
+			run("-V", "-p", pkPath, "-m", msgPath, c.sigFlag, sigPath)
+
+			cliMsgPath := writeTestFile(t, dir, "from-"+c.name+".txt", "signed by "+c.name)
+			cliSigPath := cliMsgPath + ".minisig2"
+			run("-S", "-s", skPath, "-m", cliMsgPath, c.sigFlag, cliSigPath, "-t", "from "+c.name)
+			cliSig, err := NewSignatureFromFile(cliSigPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := pk.VerifyFromFile(cliMsgPath, cliSig); !ok {
+				t.Fatal(err)
+			}
+			if want := "trusted comment: from " + c.name; cliSig.TrustedComment != want {
+				t.Fatalf("trusted comment = %q, want %q", cliSig.TrustedComment, want)
+			}
+		})
 	}
 }
