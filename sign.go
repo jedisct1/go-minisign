@@ -8,9 +8,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -21,7 +21,6 @@ import (
 )
 
 const (
-	sigAlgEd            = "Ed"
 	kdfAlgScrypt        = "Sc"
 	chkAlgBlake2b       = "B2"
 	commentPrefix       = "untrusted comment: "
@@ -72,7 +71,7 @@ func NewPrivateKey(in string) (PrivateKey, error) {
 	copy(sk.KeyId[:], bin[54:62])
 	copy(sk.SecretKey[:], bin[62:126])
 	copy(sk.Checksum[:], bin[126:158])
-	if string(sk.SignatureAlgorithm[:]) != sigAlgEd {
+	if sk.SignatureAlgorithm != algEd25519 {
 		return sk, errors.New("minisign: unsupported signature algorithm")
 	}
 	if string(sk.ChecksumAlgorithm[:]) != chkAlgBlake2b {
@@ -227,33 +226,38 @@ type SignOptions struct {
 
 	// TrustedComment is signed as part of the global signature.
 	// Empty defaults to "timestamp:<unix>".
+	// SignFile also adds the file name, and "hashed" unless the signature is a legacy one, like the minisign CLI does.
 	TrustedComment string
 
-	// Hashed selects the prehashed signature variant ("ED"), in which the
-	// signature is computed over a Blake2b-512 hash of the message. This is
-	// the recommended mode and is required for streaming signers. When
-	// false, the signature is computed directly over the message bytes
-	// (legacy "Ed" mode).
+	// Hashed makes Ed25519 keys sign a BLAKE2b hash of the message instead of the message itself.
+	// This is the recommended mode, and the only one that doesn't need the whole message in memory.
 	Hashed bool
 }
 
 // Sign produces a minisign signature over data. The returned Signature can be
 // serialized with Encode.
 func (sk *PrivateKey) Sign(data []byte, opts SignOptions) (Signature, error) {
-	if opts.Hashed {
-		h, _ := blake2b.New512(nil)
-		h.Write(data)
-		return sk.signRaw(h.Sum(nil), true, opts)
-	}
-	return sk.signRaw(data, false, opts)
+	return sk.sign(messageInMemory(data), "", opts)
 }
 
-func (sk *PrivateKey) signRaw(message []byte, hashed bool, opts SignOptions) (Signature, error) {
+// SignFile is like Sign, for the content of a file.
+// The file is streamed, unless a legacy signature is requested.
+func (sk *PrivateKey) SignFile(file string, opts SignOptions) (Signature, error) {
+	return sk.sign(messageFromFile(file), filepath.Base(file), opts)
+}
+
+func (sk *PrivateKey) sign(msg message, fileName string, opts SignOptions) (Signature, error) {
 	if sk.IsEncrypted() {
 		return Signature{}, errors.New("minisign: the secret key is encrypted, call Decrypt first")
 	}
-	if string(sk.SignatureAlgorithm[:]) != sigAlgEd {
+	var signatureAlgorithm [2]byte
+	switch {
+	case sk.SignatureAlgorithm != algEd25519:
 		return Signature{}, errors.New("minisign: unsupported signature algorithm")
+	case opts.Hashed:
+		signatureAlgorithm = algEd25519Hashed
+	default:
+		signatureAlgorithm = algEd25519
 	}
 
 	untrusted := opts.UntrustedComment
@@ -269,6 +273,12 @@ func (sk *PrivateKey) signRaw(message []byte, hashed bool, opts SignOptions) (Si
 	trusted := opts.TrustedComment
 	if trusted == "" {
 		trusted = fmt.Sprintf("timestamp:%d", time.Now().Unix())
+		if fileName != "" {
+			trusted += "\tfile:" + fileName
+			if signatureAlgorithm != algEd25519 {
+				trusted += "\thashed"
+			}
+		}
 	}
 	if hasNewline(trusted) {
 		return Signature{}, errors.New("minisign: the trusted comment must fit on a single line")
@@ -280,64 +290,21 @@ func (sk *PrivateKey) signRaw(message []byte, hashed bool, opts SignOptions) (Si
 		return Signature{}, fmt.Errorf("minisign: the trusted comment is longer than %d bytes", trustedCommentMaxLen)
 	}
 
+	signed, err := msg(signatureAlgorithm)
+	if err != nil {
+		return Signature{}, err
+	}
+
 	var sig Signature
 	sig.KeyId = sk.KeyId
 	sig.UntrustedComment = commentPrefix + untrusted
 	sig.TrustedComment = trustedPrefix + trusted
-	if hashed {
-		sig.SignatureAlgorithm = [2]byte{'E', 'D'}
-	} else {
-		sig.SignatureAlgorithm = [2]byte{'E', 'd'}
-	}
+	sig.SignatureAlgorithm = signatureAlgorithm
 
 	edSK := ed25519.PrivateKey(sk.SecretKey[:])
-	raw := ed25519.Sign(edSK, message)
-	copy(sig.Signature[:], raw)
-
-	global := make([]byte, 0, len(raw)+len(trusted))
-	global = append(global, raw...)
-	global = append(global, trusted...)
-	copy(sig.GlobalSignature[:], ed25519.Sign(edSK, global))
-
+	copy(sig.Signature[:], ed25519.Sign(edSK, signed))
+	copy(sig.GlobalSignature[:], ed25519.Sign(edSK, slices.Concat(sig.Signature[:], []byte(trusted))))
 	return sig, nil
-}
-
-// SignFile signs the contents of a file. In Hashed mode the file is streamed
-// through Blake2b-512 with constant memory; in legacy mode the file is loaded
-// into memory because Ed25519 needs the message twice.
-//
-// If opts.TrustedComment is empty, a default of "timestamp:<unix>\tfile:<base>"
-// (with "\thashed" appended for prehashed signatures) is used — matching what
-// the reference minisign(1) CLI writes.
-func (sk *PrivateKey) SignFile(file string, opts SignOptions) (Signature, error) {
-	if opts.TrustedComment == "" {
-		opts.TrustedComment = defaultTrustedComment(filepath.Base(file), opts.Hashed)
-	}
-	if !opts.Hashed {
-		data, err := os.ReadFile(file)
-		if err != nil {
-			return Signature{}, err
-		}
-		return sk.signRaw(data, false, opts)
-	}
-	f, err := os.Open(file)
-	if err != nil {
-		return Signature{}, err
-	}
-	defer f.Close()
-	h, _ := blake2b.New512(nil)
-	if _, err := io.Copy(h, f); err != nil {
-		return Signature{}, err
-	}
-	return sk.signRaw(h.Sum(nil), true, opts)
-}
-
-func defaultTrustedComment(basename string, hashed bool) string {
-	suffix := ""
-	if hashed {
-		suffix = "\thashed"
-	}
-	return fmt.Sprintf("timestamp:%d\tfile:%s%s", time.Now().Unix(), basename, suffix)
 }
 
 // Encode serializes the signature into the textual minisign .minisig format.

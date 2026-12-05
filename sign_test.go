@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -225,6 +226,40 @@ func TestSignFileStreamHashedInterop(t *testing.T) {
 	out, err := exec.Command(bin, "-Vm", msgPath, "-p", pubPath).CombinedOutput()
 	if err != nil {
 		t.Fatalf("minisign verify failed: %v\n%s", err, out)
+	}
+}
+
+// Legacy signatures cover the message itself, so signing or verifying one in memory shouldn't copy it.
+func TestLegacyInMemoryDoesNotCopyMessage(t *testing.T) {
+	sk, err := DecodePrivateKey(testUnencryptedSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := DecodePublicKey(testUnencryptedPK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := make([]byte, 4<<20)
+	allocated := func(f func()) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		f()
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+
+	var sig Signature
+	if n := allocated(func() { sig, err = sk.Sign(msg, SignOptions{}) }); n > uint64(len(msg))/2 {
+		t.Errorf("Sign allocated %d bytes for a %d-byte message", n, len(msg))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := allocated(func() { _, err = pk.Verify(msg, sig) }); n > uint64(len(msg))/2 {
+		t.Errorf("Verify allocated %d bytes for a %d-byte message", n, len(msg))
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

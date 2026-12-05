@@ -4,10 +4,18 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"hash"
+	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"golang.org/x/crypto/blake2b"
+)
+
+var (
+	algEd25519       = [2]byte{'E', 'd'}
+	algEd25519Hashed = [2]byte{'E', 'D'}
 )
 
 // PublicKey is a minisign public key.
@@ -100,45 +108,94 @@ func NewSignatureFromFile(file string) (Signature, error) {
 	return DecodeSignature(string(bin))
 }
 
-// Verify reports whether signature is a valid signature of bin, and if not, returns an error saying why.
-func (publicKey *PublicKey) Verify(bin []byte, signature Signature) (bool, error) {
-	if publicKey.SignatureAlgorithm != [2]byte{'E', 'd'} {
-		return false, errors.New("minisign: unsupported public key algorithm")
+// A message returns what a signature covers: a hash of the message, or the message itself for legacy signatures.
+//
+// Signing and verifying only call it once everything else has been checked, so that mistakes show up before a large file is read.
+type message func(signatureAlgorithm [2]byte) ([]byte, error)
+
+func newMessageHash(signatureAlgorithm [2]byte) hash.Hash {
+	switch signatureAlgorithm {
+	case algEd25519Hashed:
+		h, _ := blake2b.New512(nil)
+		return h
 	}
-	prehashed := false
-	if signature.SignatureAlgorithm[0] == 0x45 && signature.SignatureAlgorithm[1] == 0x64 {
-		prehashed = false
-	} else if signature.SignatureAlgorithm[0] == 0x45 && signature.SignatureAlgorithm[1] == 0x44 {
-		prehashed = true
-	} else {
-		return false, errors.New("minisign: unsupported signature algorithm")
+	return nil
+}
+
+func messageInMemory(data []byte) message {
+	return func(signatureAlgorithm [2]byte) ([]byte, error) {
+		h := newMessageHash(signatureAlgorithm)
+		if h == nil {
+			return data, nil
+		}
+		h.Write(data)
+		return h.Sum(nil), nil
+	}
+}
+
+func messageFromFile(file string) message {
+	return func(signatureAlgorithm [2]byte) ([]byte, error) {
+		h := newMessageHash(signatureAlgorithm)
+		if h == nil {
+			return os.ReadFile(file)
+		}
+		f, err := os.Open(file)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if _, err := io.Copy(h, f); err != nil {
+			return nil, err
+		}
+		return h.Sum(nil), nil
+	}
+}
+
+func (publicKey *PublicKey) checkSignature(signature *Signature) error {
+	switch signature.SignatureAlgorithm {
+	case algEd25519, algEd25519Hashed:
+		if publicKey.SignatureAlgorithm != algEd25519 {
+			return errors.New("minisign: this is an Ed25519 signature, but the public key isn't an Ed25519 key")
+		}
+	default:
+		return errors.New("minisign: unsupported signature algorithm")
 	}
 	if publicKey.KeyId != signature.KeyId {
-		return false, errors.New("minisign: the signature was made with a different key")
+		return errors.New("minisign: the signature was made with a different key")
 	}
-	if !strings.HasPrefix(signature.TrustedComment, "trusted comment: ") {
-		return false, errors.New("minisign: unexpected format for the trusted comment")
+	if !strings.HasPrefix(signature.TrustedComment, trustedPrefix) {
+		return errors.New("minisign: unexpected format for the trusted comment")
 	}
+	return nil
+}
 
-	if prehashed {
-		h, _ := blake2b.New512(nil)
-		h.Write(bin)
-		bin = h.Sum(nil)
+func (publicKey *PublicKey) verify(msg message, signature Signature) error {
+	if err := publicKey.checkSignature(&signature); err != nil {
+		return err
 	}
-	if !ed25519.Verify(ed25519.PublicKey(publicKey.PublicKey[:]), bin, signature.Signature[:]) {
-		return false, errors.New("minisign: invalid signature")
+	signed, err := msg(signature.SignatureAlgorithm)
+	if err != nil {
+		return err
 	}
-	if !ed25519.Verify(ed25519.PublicKey(publicKey.PublicKey[:]), append(signature.Signature[:], []byte(signature.TrustedComment)[17:]...), signature.GlobalSignature[:]) {
-		return false, errors.New("minisign: invalid global signature")
+	trustedComment := []byte(signature.TrustedComment[len(trustedPrefix):])
+	if !ed25519.Verify(publicKey.PublicKey[:], signed, signature.Signature[:]) {
+		return errors.New("minisign: invalid signature")
 	}
-	return true, nil
+	if !ed25519.Verify(publicKey.PublicKey[:], slices.Concat(signature.Signature[:], trustedComment), signature.GlobalSignature[:]) {
+		return errors.New("minisign: invalid global signature")
+	}
+	return nil
+}
+
+// Verify reports whether signature is a valid signature of bin, and if not, returns an error saying why.
+func (publicKey *PublicKey) Verify(bin []byte, signature Signature) (bool, error) {
+	err := publicKey.verify(messageInMemory(bin), signature)
+	return err == nil, err
 }
 
 // VerifyFromFile is like Verify, for the content of a file.
+// The file is streamed, unless the signature is a legacy one.
 func (publicKey *PublicKey) VerifyFromFile(file string, signature Signature) (bool, error) {
-	bin, err := os.ReadFile(file)
-	if err != nil {
-		return false, err
-	}
-	return publicKey.Verify(bin, signature)
+	err := publicKey.verify(messageFromFile(file), signature)
+	return err == nil, err
 }
