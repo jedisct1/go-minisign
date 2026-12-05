@@ -1,4 +1,4 @@
-// SLH-DSA, adapted from githb.com/jedisct1/slh-dsa.h
+// SLH-DSA, adapted from github.com/jedisct1/slh-dsa.h
 package slhdsa
 
 import (
