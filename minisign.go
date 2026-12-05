@@ -29,7 +29,7 @@ func NewPublicKey(publicKeyStr string) (PublicKey, error) {
 	var publicKey PublicKey
 	bin, err := base64.StdEncoding.DecodeString(publicKeyStr)
 	if err != nil || len(bin) != 42 {
-		return publicKey, errors.New("Invalid encoded public key")
+		return publicKey, errors.New("minisign: invalid encoded public key")
 	}
 	copy(publicKey.SignatureAlgorithm[:], bin[0:2])
 	copy(publicKey.KeyId[:], bin[2:10])
@@ -41,7 +41,7 @@ func DecodePublicKey(in string) (PublicKey, error) {
 	var publicKey PublicKey
 	lines := strings.SplitN(in, "\n", 2)
 	if len(lines) < 2 {
-		return publicKey, errors.New("Incomplete encoded public key")
+		return publicKey, errors.New("minisign: incomplete encoded public key")
 	}
 	return NewPublicKey(lines[1])
 }
@@ -54,17 +54,17 @@ func DecodeSignature(in string) (Signature, error) {
 	var signature Signature
 	lines := strings.SplitN(in, "\n", 4)
 	if len(lines) < 4 {
-		return signature, errors.New("Incomplete encoded signature")
+		return signature, errors.New("minisign: incomplete encoded signature")
 	}
 	signature.UntrustedComment = trimCarriageReturn(lines[0])
 	bin1, err := base64.StdEncoding.DecodeString(lines[1])
 	if err != nil || len(bin1) != 74 {
-		return signature, errors.New("Invalid encoded signature")
+		return signature, errors.New("minisign: invalid encoded signature")
 	}
 	signature.TrustedComment = trimCarriageReturn(lines[2])
 	bin2, err := base64.StdEncoding.DecodeString(lines[3])
 	if err != nil || len(bin2) != 64 {
-		return signature, errors.New("Invalid encoded signature")
+		return signature, errors.New("minisign: invalid encoded signature")
 	}
 	copy(signature.SignatureAlgorithm[:], bin1[0:2])
 	copy(signature.KeyId[:], bin1[2:10])
@@ -93,7 +93,7 @@ func NewSignatureFromFile(file string) (Signature, error) {
 
 func (publicKey *PublicKey) Verify(bin []byte, signature Signature) (bool, error) {
 	if publicKey.SignatureAlgorithm != [2]byte{'E', 'd'} {
-		return false, errors.New("Incompatible signature algorithm")
+		return false, errors.New("minisign: unsupported public key algorithm")
 	}
 	prehashed := false
 	if signature.SignatureAlgorithm[0] == 0x45 && signature.SignatureAlgorithm[1] == 0x64 {
@@ -101,13 +101,13 @@ func (publicKey *PublicKey) Verify(bin []byte, signature Signature) (bool, error
 	} else if signature.SignatureAlgorithm[0] == 0x45 && signature.SignatureAlgorithm[1] == 0x44 {
 		prehashed = true
 	} else {
-		return false, errors.New("Unsupported signature algorithm")
+		return false, errors.New("minisign: unsupported signature algorithm")
 	}
 	if publicKey.KeyId != signature.KeyId {
-		return false, errors.New("Incompatible key identifiers")
+		return false, errors.New("minisign: the signature was made with a different key")
 	}
 	if !strings.HasPrefix(signature.TrustedComment, "trusted comment: ") {
-		return false, errors.New("Unexpected format for the trusted comment")
+		return false, errors.New("minisign: unexpected format for the trusted comment")
 	}
 
 	if prehashed {
@@ -116,10 +116,10 @@ func (publicKey *PublicKey) Verify(bin []byte, signature Signature) (bool, error
 		bin = h.Sum(nil)
 	}
 	if !ed25519.Verify(ed25519.PublicKey(publicKey.PublicKey[:]), bin, signature.Signature[:]) {
-		return false, errors.New("Invalid signature")
+		return false, errors.New("minisign: invalid signature")
 	}
 	if !ed25519.Verify(ed25519.PublicKey(publicKey.PublicKey[:]), append(signature.Signature[:], []byte(signature.TrustedComment)[17:]...), signature.GlobalSignature[:]) {
-		return false, errors.New("Invalid global signature")
+		return false, errors.New("minisign: invalid global signature")
 	}
 	return true, nil
 }

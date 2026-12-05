@@ -59,7 +59,7 @@ func NewPrivateKey(in string) (PrivateKey, error) {
 	var sk PrivateKey
 	bin, err := base64.StdEncoding.DecodeString(trimCarriageReturn(in))
 	if err != nil || len(bin) != secretKeyLen {
-		return sk, errors.New("Invalid encoded secret key")
+		return sk, errors.New("minisign: invalid encoded secret key")
 	}
 	copy(sk.SignatureAlgorithm[:], bin[0:2])
 	copy(sk.KDFAlgorithm[:], bin[2:4])
@@ -71,10 +71,10 @@ func NewPrivateKey(in string) (PrivateKey, error) {
 	copy(sk.SecretKey[:], bin[62:126])
 	copy(sk.Checksum[:], bin[126:158])
 	if string(sk.SignatureAlgorithm[:]) != sigAlgEd {
-		return sk, errors.New("Unsupported signature algorithm")
+		return sk, errors.New("minisign: unsupported signature algorithm")
 	}
 	if string(sk.ChecksumAlgorithm[:]) != chkAlgBlake2b {
-		return sk, errors.New("Unsupported checksum algorithm")
+		return sk, errors.New("minisign: unsupported checksum algorithm")
 	}
 	return sk, nil
 }
@@ -84,7 +84,7 @@ func NewPrivateKey(in string) (PrivateKey, error) {
 func DecodePrivateKey(in string) (PrivateKey, error) {
 	lines := strings.SplitN(in, "\n", 2)
 	if len(lines) < 2 {
-		return PrivateKey{}, errors.New("Incomplete encoded secret key")
+		return PrivateKey{}, errors.New("minisign: incomplete encoded secret key")
 	}
 	sk, err := NewPrivateKey(lines[1])
 	if err != nil {
@@ -131,7 +131,7 @@ func scryptParamsFromLimits(opslimit, memlimit uint64) (N, r, p int, err error) 
 		p = int(maxrp / uint64(r))
 	}
 	if ln >= 63 {
-		return 0, 0, 0, errors.New("Invalid scrypt parameters")
+		return 0, 0, 0, errors.New("minisign: invalid scrypt parameters")
 	}
 	N = 1 << ln
 	return N, r, p, nil
@@ -144,7 +144,7 @@ func (sk *PrivateKey) Decrypt(password string) error {
 		return nil
 	}
 	if string(sk.KDFAlgorithm[:]) != kdfAlgScrypt {
-		return errors.New("Unsupported KDF algorithm")
+		return errors.New("minisign: unsupported KDF algorithm")
 	}
 	N, r, p, err := scryptParamsFromLimits(sk.KDFOpsLimit, sk.KDFMemLimit)
 	if err != nil {
@@ -177,7 +177,7 @@ func (sk *PrivateKey) Decrypt(password string) error {
 	h.Write(secret[:])
 	expected := h.Sum(nil)
 	if subtle.ConstantTimeCompare(expected, chk[:]) != 1 {
-		return errors.New("Wrong password")
+		return errors.New("minisign: wrong password")
 	}
 	sk.KeyId = keyId
 	sk.SecretKey = secret
@@ -256,10 +256,10 @@ func (sk *PrivateKey) Sign(data []byte, opts SignOptions) (Signature, error) {
 
 func (sk *PrivateKey) signRaw(message []byte, hashed bool, opts SignOptions) (Signature, error) {
 	if sk.IsEncrypted() {
-		return Signature{}, errors.New("Secret key is encrypted; call Decrypt first")
+		return Signature{}, errors.New("minisign: the secret key is encrypted, call Decrypt first")
 	}
 	if string(sk.SignatureAlgorithm[:]) != sigAlgEd {
-		return Signature{}, errors.New("Unsupported signature algorithm")
+		return Signature{}, errors.New("minisign: unsupported signature algorithm")
 	}
 
 	untrusted := opts.UntrustedComment
@@ -267,20 +267,20 @@ func (sk *PrivateKey) signRaw(message []byte, hashed bool, opts SignOptions) (Si
 		untrusted = defaultSigUntrusted
 	}
 	if hasNewline(untrusted) {
-		return Signature{}, errors.New("Untrusted comment must fit on a single line")
+		return Signature{}, errors.New("minisign: the untrusted comment must fit on a single line")
 	}
 	trusted := opts.TrustedComment
 	if trusted == "" {
 		trusted = fmt.Sprintf("timestamp:%d", time.Now().Unix())
 	}
 	if hasNewline(trusted) {
-		return Signature{}, errors.New("Trusted comment must fit on a single line")
+		return Signature{}, errors.New("minisign: the trusted comment must fit on a single line")
 	}
 	if !isPrintable(trusted) {
-		return Signature{}, errors.New("Trusted comment contains unprintable characters")
+		return Signature{}, errors.New("minisign: the trusted comment contains unprintable characters")
 	}
 	if len(trusted) > trustedCommentMaxLen {
-		return Signature{}, errors.New("Trusted comment too long")
+		return Signature{}, fmt.Errorf("minisign: the trusted comment is longer than %d bytes", trustedCommentMaxLen)
 	}
 
 	var sig Signature
