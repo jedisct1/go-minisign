@@ -54,6 +54,9 @@ func NewPublicKey(publicKeyStr string) (PublicKey, error) {
 	copy(publicKey.SignatureAlgorithm[:], bin[0:2])
 	copy(publicKey.KeyId[:], bin[2:10])
 	copy(publicKey.PublicKey[:], bin[10:42])
+	if publicKey.SignatureAlgorithm != algEd25519 && publicKey.SignatureAlgorithm != algSLHDSA {
+		return publicKey, errors.New("minisign: unsupported public key algorithm")
+	}
 	return publicKey, nil
 }
 

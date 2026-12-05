@@ -101,6 +101,9 @@ func TestDecodeRejectsBadSLHDSAInput(t *testing.T) {
 	if _, err := DecodePrivateKey(editPayload(testSLHDSAUnencryptedSK, func(b []byte) []byte { b[100] ^= 1; return b })); err == nil {
 		t.Error("damaged secret key accepted")
 	}
+	if _, err := DecodePublicKey(editPayload(testSLHDSAUnencryptedPK, func(b []byte) []byte { b[0] = 'X'; return b })); err == nil {
+		t.Error("public key with an unknown algorithm accepted")
+	}
 }
 
 func TestVerifyRejectsMismatchedAlgorithms(t *testing.T) {
