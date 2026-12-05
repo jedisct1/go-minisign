@@ -30,9 +30,9 @@ const (
 	secretKeyLen        = 158
 	streamLen           = 104
 
-	// trustedCommentMaxLen mirrors TRUSTEDCOMMENTMAXBYTES in the C
-	// reference: any longer line cannot be read back by minisign(1).
-	trustedCommentMaxLen = 8192 - len(trustedPrefix)
+	// The longest comments minisign can read back, even with CRLF line endings.
+	untrustedCommentMaxLen = 1024 - len(commentPrefix) - 3
+	trustedCommentMaxLen   = 8192 - len(trustedPrefix) - 3
 )
 
 // PrivateKey is a minisign Ed25519 secret key. It may be stored in encrypted
@@ -262,6 +262,9 @@ func (sk *PrivateKey) signRaw(message []byte, hashed bool, opts SignOptions) (Si
 	}
 	if hasNewline(untrusted) {
 		return Signature{}, errors.New("minisign: the untrusted comment must fit on a single line")
+	}
+	if len(untrusted) > untrustedCommentMaxLen {
+		return Signature{}, fmt.Errorf("minisign: the untrusted comment is longer than %d bytes", untrustedCommentMaxLen)
 	}
 	trusted := opts.TrustedComment
 	if trusted == "" {

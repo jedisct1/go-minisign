@@ -147,37 +147,27 @@ func TestSignDefaults(t *testing.T) {
 	}
 }
 
-func TestSignRejectsMultilineComments(t *testing.T) {
+func TestSignValidatesComments(t *testing.T) {
 	sk, err := DecodePrivateKey(testUnencryptedSK)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sk.Sign([]byte("x"), SignOptions{UntrustedComment: "a\nb"}); err == nil {
-		t.Fatal("expected error for multiline untrusted comment")
-	}
-	if _, err := sk.Sign([]byte("x"), SignOptions{TrustedComment: "a\nb"}); err == nil {
-		t.Fatal("expected error for multiline trusted comment")
-	}
-}
-
-func TestSignRejectsUnprintableTrustedComment(t *testing.T) {
-	sk, err := DecodePrivateKey(testUnencryptedSK)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sk.Sign([]byte("x"), SignOptions{TrustedComment: "foo\x01bar"}); err == nil {
-		t.Fatal("expected error for unprintable trusted comment")
-	}
-}
-
-func TestSignRejectsOverlongTrustedComment(t *testing.T) {
-	sk, err := DecodePrivateKey(testUnencryptedSK)
-	if err != nil {
-		t.Fatal(err)
-	}
-	long := strings.Repeat("a", 8200)
-	if _, err := sk.Sign([]byte("x"), SignOptions{TrustedComment: long}); err == nil {
-		t.Fatal("expected error for overlong trusted comment")
+	for _, tc := range []struct {
+		name    string
+		opts    SignOptions
+		wantErr bool
+	}{
+		{"multiline untrusted", SignOptions{UntrustedComment: "a\nb"}, true},
+		{"multiline trusted", SignOptions{TrustedComment: "a\nb"}, true},
+		{"unprintable trusted", SignOptions{TrustedComment: "foo\x01bar"}, true},
+		{"longest untrusted", SignOptions{UntrustedComment: strings.Repeat("a", 1002)}, false},
+		{"overlong untrusted", SignOptions{UntrustedComment: strings.Repeat("a", 1003)}, true},
+		{"longest trusted", SignOptions{TrustedComment: strings.Repeat("a", 8172)}, false},
+		{"overlong trusted", SignOptions{TrustedComment: strings.Repeat("a", 8173)}, true},
+	} {
+		if _, err := sk.Sign([]byte("x"), tc.opts); (err != nil) != tc.wantErr {
+			t.Errorf("%s: err = %v, wantErr %v", tc.name, err, tc.wantErr)
+		}
 	}
 }
 
