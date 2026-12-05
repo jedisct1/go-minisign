@@ -154,13 +154,13 @@ func (sk *PrivateKey) Decrypt(password string) error {
 	if err != nil {
 		return err
 	}
-	defer wipe(stream)
+	defer clear(stream)
 
 	var keyId [8]byte
 	var secret [64]byte
 	var chk [32]byte
-	defer wipe(secret[:])
-	defer wipe(chk[:])
+	defer clear(secret[:])
+	defer clear(chk[:])
 	for i := range keyId {
 		keyId[i] = sk.KeyId[i] ^ stream[i]
 	}
@@ -190,15 +190,9 @@ func (sk *PrivateKey) Decrypt(password string) error {
 // Call this when the key is no longer needed; the buffer will not be usable
 // for signing afterwards.
 func (sk *PrivateKey) Wipe() {
-	wipe(sk.SecretKey[:])
-	wipe(sk.Checksum[:])
-	wipe(sk.KeyId[:])
-}
-
-func wipe(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
+	clear(sk.SecretKey[:])
+	clear(sk.Checksum[:])
+	clear(sk.KeyId[:])
 }
 
 // isPrintable matches the C reference's is_printable so that trusted comments
