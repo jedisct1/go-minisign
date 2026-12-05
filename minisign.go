@@ -10,21 +10,26 @@ import (
 	"golang.org/x/crypto/blake2b"
 )
 
+// PublicKey is a minisign public key.
 type PublicKey struct {
 	SignatureAlgorithm [2]byte
 	KeyId              [8]byte
 	PublicKey          [32]byte
 }
 
+// Signature is a decoded minisign signature file.
 type Signature struct {
-	UntrustedComment   string
+	UntrustedComment string
+	// SignatureAlgorithm is "Ed" for legacy Ed25519 signatures, and "ED" when Ed25519 signs a BLAKE2b hash of the message.
 	SignatureAlgorithm [2]byte
 	KeyId              [8]byte
 	Signature          [64]byte
 	TrustedComment     string
-	GlobalSignature    [64]byte
+	// GlobalSignature signs the trusted comment.
+	GlobalSignature [64]byte
 }
 
+// NewPublicKey decodes a base64-encoded public key, the second line of a public key file.
 func NewPublicKey(publicKeyStr string) (PublicKey, error) {
 	var publicKey PublicKey
 	bin, err := base64.StdEncoding.DecodeString(publicKeyStr)
@@ -37,6 +42,7 @@ func NewPublicKey(publicKeyStr string) (PublicKey, error) {
 	return publicKey, nil
 }
 
+// DecodePublicKey parses the content of a public key file.
 func DecodePublicKey(in string) (PublicKey, error) {
 	var publicKey PublicKey
 	lines := strings.SplitN(in, "\n", 2)
@@ -50,6 +56,7 @@ func trimCarriageReturn(input string) string {
 	return strings.TrimRight(input, "\r")
 }
 
+// DecodeSignature parses a .minisig file.
 func DecodeSignature(in string) (Signature, error) {
 	var signature Signature
 	lines := strings.SplitN(in, "\n", 4)
@@ -73,6 +80,7 @@ func DecodeSignature(in string) (Signature, error) {
 	return signature, nil
 }
 
+// NewPublicKeyFromFile reads and parses a public key file.
 func NewPublicKeyFromFile(file string) (PublicKey, error) {
 	var publicKey PublicKey
 	bin, err := os.ReadFile(file)
@@ -82,6 +90,7 @@ func NewPublicKeyFromFile(file string) (PublicKey, error) {
 	return DecodePublicKey(string(bin))
 }
 
+// NewSignatureFromFile reads and parses a signature file.
 func NewSignatureFromFile(file string) (Signature, error) {
 	var signature Signature
 	bin, err := os.ReadFile(file)
@@ -91,6 +100,7 @@ func NewSignatureFromFile(file string) (Signature, error) {
 	return DecodeSignature(string(bin))
 }
 
+// Verify reports whether signature is a valid signature of bin, and if not, returns an error saying why.
 func (publicKey *PublicKey) Verify(bin []byte, signature Signature) (bool, error) {
 	if publicKey.SignatureAlgorithm != [2]byte{'E', 'd'} {
 		return false, errors.New("minisign: unsupported public key algorithm")
@@ -124,6 +134,7 @@ func (publicKey *PublicKey) Verify(bin []byte, signature Signature) (bool, error
 	return true, nil
 }
 
+// VerifyFromFile is like Verify, for the content of a file.
 func (publicKey *PublicKey) VerifyFromFile(file string, signature Signature) (bool, error) {
 	bin, err := os.ReadFile(file)
 	if err != nil {
