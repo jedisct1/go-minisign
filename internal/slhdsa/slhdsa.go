@@ -66,9 +66,8 @@ func (a *address) setWords(word1, word2 uint32) {
 	binary.BigEndian.PutUint32(a[18:22], word2)
 }
 
-// Every hash starts with the same PK.seed block, so the SHA-256 state after it is computed once and restored for each call.
-//
-// The buffers live here because anything passed to hash.Hash ends up on the heap, and this saves an allocation per hash.
+// Every hash starts with the same PK.seed block, so we hash it once and restore that state each time.
+// The buffers live here because anything passed to hash.Hash escapes to the heap.
 type state struct {
 	h        sha256State
 	oneBlock bool
@@ -123,7 +122,7 @@ func (s *state) oneBlockAgrees(adrs *address, in []byte) bool {
 	return slow == fast
 }
 
-// wipe restores the public PK.seed state rather than calling Reset, because Reset leaves the last pending block in place.
+// wipe restores the PK.seed state instead of calling Reset, which would leave the last block behind.
 func (s *state) wipe() {
 	clear(s.input[:])
 	clear(s.chains[:])
@@ -192,25 +191,8 @@ func (s *state) wotsPublicKey(out []byte, base *address, keyPair uint32, positio
 	s.thash(out, &adrs, s.chains[:])
 }
 
-func (s *state) wotsLeaf(out []byte, base *address, keyPair uint32) {
-	for i := range uint32(wotsChains) {
-		s.prf(s.chains[i*n:][:n], base, adrsWOTSPRF, keyPair, i, 0)
-	}
-	var start [wotsChains]uint32
-	s.wotsPublicKey(out, base, keyPair, &start)
-}
-
-func (s *state) forsLeaf(out []byte, base *address, keyPair, index uint32) {
-	s.prf(out, base, adrsFORSPRF, keyPair, 0, index)
-	var adrs address
-	adrs.setType(base, adrsFORSTree, keyPair)
-	adrs.setWords(0, index)
-	s.thash(out, &adrs, out)
-}
-
-// treeRoot computes the root of the FORS or XMSS tree containing signedLeaf, along with the authentication path of that leaf if auth isn't nil.
-//
-// FORS leaf indices carry the tree number in their upper bits, so the FORS trees of a key pair never share a leaf address.
+// treeRoot computes the root of the FORS or XMSS tree that contains signedLeaf, and its authentication path if auth isn't nil.
+// FORS leaf indices include the tree number, so two FORS trees never share an address.
 func (s *state) treeRoot(root, auth []byte, base *address, keyPair, signedLeaf uint32, fors bool) {
 	var adrs address
 	height := uint32(xmssHeight)
@@ -226,9 +208,15 @@ func (s *state) treeRoot(root, auth []byte, base *address, keyPair, signedLeaf u
 		index := firstLeaf + i
 		node := s.stack[top*n:][:n]
 		if fors {
-			s.forsLeaf(node, base, keyPair, index)
+			s.prf(node, base, adrsFORSPRF, keyPair, 0, index)
+			adrs.setWords(0, index)
+			s.thash(node, &adrs, node)
 		} else {
-			s.wotsLeaf(node, base, index)
+			for j := range uint32(wotsChains) {
+				s.prf(s.chains[j*n:][:n], base, adrsWOTSPRF, index, j, 0)
+			}
+			var start [wotsChains]uint32
+			s.wotsPublicKey(node, base, index, &start)
 		}
 		// As long as this node is a right child, merge it with its sibling on the stack.
 		for z := uint32(0); ; z++ {
@@ -281,15 +269,6 @@ func writeMessage(h hash.Hash, ctx, msg []byte) {
 	h.Write(msg)
 }
 
-func randomizer(r, skPRF, optRand, ctx, msg []byte) {
-	mac := hmac.New(sha256.New, skPRF)
-	mac.Write(optRand)
-	writeMessage(mac, ctx, msg)
-	var digest [sha256.Size]byte
-	copy(r, mac.Sum(digest[:0]))
-	clear(digest[:])
-}
-
 func selectKeys(r, pk, ctx, msg []byte) (forsLeaves [forsTrees]uint32, tree uint64, keyPair uint32) {
 	h := sha256.New()
 	h.Write(r)
@@ -334,7 +313,7 @@ func NewPrivateKey(seed []byte) ([]byte, error) {
 //
 // optRand should be 16 fresh random bytes. With nil, signatures are deterministic.
 //
-// A hardware fault while signing can leak enough to forge signatures, so the signature is computed twice and verified before being returned.
+// A hardware glitch while signing can leak enough to forge signatures, so we sign twice and check the result before returning it.
 func Sign(privateKey, msg, ctx, optRand []byte) ([]byte, error) {
 	if len(privateKey) != PrivateKeySize {
 		return nil, errors.New("slhdsa: the private key must be 64 bytes long")
@@ -365,7 +344,12 @@ func signOnce(sig, sk, msg, ctx, optRand []byte) {
 	defer s.wipe()
 
 	r := sig[:n]
-	randomizer(r, skPRF, optRand, ctx, msg)
+	mac := hmac.New(sha256.New, skPRF)
+	mac.Write(optRand)
+	writeMessage(mac, ctx, msg)
+	var digest [sha256.Size]byte
+	copy(r, mac.Sum(digest[:0]))
+	clear(digest[:])
 	forsLeaves, tree, keyPair := selectKeys(r, pk, ctx, msg)
 
 	var adrs, rootsAdrs address
