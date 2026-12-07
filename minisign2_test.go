@@ -80,6 +80,24 @@ func TestVerifySLHDSA(t *testing.T) {
 	}
 }
 
+func TestSignatureDefaultExtension(t *testing.T) {
+	for secretKey, want := range map[string]string{testSLHDSAUnencryptedSK: ".minisig2", testUnencryptedSK: ".minisig"} {
+		sk, err := DecodePrivateKey(secretKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := sk.Sign(nil, SignOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pk := sk.PublicKey()
+		got := [3]string{sk.SignatureDefaultExtension(), pk.SignatureDefaultExtension(), sig.SignatureDefaultExtension()}
+		if got != [3]string{want, want, want} {
+			t.Errorf("The secret key, public key and signature extensions are %q, want %q", got, want)
+		}
+	}
+}
+
 func TestDecodeRejectsBadSLHDSAInput(t *testing.T) {
 	editPayload := func(file string, edit func([]byte) []byte) string {
 		lines := strings.Split(file, "\n")
