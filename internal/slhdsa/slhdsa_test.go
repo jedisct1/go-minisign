@@ -158,6 +158,21 @@ func TestSignRejectsBadInput(t *testing.T) {
 	}
 }
 
+func TestOneBlockHashing(t *testing.T) {
+	s := newState(make([]byte, n), nil)
+	if !s.oneBlock {
+		t.Fatal("the one-block shortcut is off, crypto/sha256 must have changed how it marshals its state")
+	}
+	// Long to short, so the shortcut has to clear the old padding.
+	var adrs address
+	in := bytes.Repeat([]byte{0xa5}, sha256.BlockSize-len(adrs))
+	for size := len(in); size >= 0; size-- {
+		if !s.oneBlockAgrees(&adrs, in[:size]) {
+			t.Fatalf("the one-block shortcut and Sum disagree on %d bytes of input", size)
+		}
+	}
+}
+
 func BenchmarkSign(b *testing.B) {
 	sk, _ := NewPrivateKey(make([]byte, SeedSize))
 	msg := make([]byte, 64)
