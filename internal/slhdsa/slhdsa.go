@@ -46,7 +46,8 @@ const (
 	adrsFORSPRF
 )
 
-type address [22]byte
+// address is the start of an ADRS: layer, tree, type and key pair.
+type address [14]byte
 
 func (a *address) setLayerTree(layer int, tree uint64) {
 	*a = address{}
@@ -55,15 +56,9 @@ func (a *address) setLayerTree(layer int, tree uint64) {
 }
 
 func (a *address) setType(base *address, typ byte, keyPair uint32) {
-	*a = address{}
-	copy(a[:9], base[:9])
+	*a = *base
 	a[9] = typ
 	binary.BigEndian.PutUint32(a[10:14], keyPair)
-}
-
-func (a *address) setWords(word1, word2 uint32) {
-	binary.BigEndian.PutUint32(a[14:18], word1)
-	binary.BigEndian.PutUint32(a[18:22], word2)
 }
 
 // Every hash starts with the same PK.seed block, so we hash it once and restore that state each time.
@@ -74,7 +69,7 @@ type state struct {
 	seeded   []byte
 	skSeed   []byte
 	digest   [marshaledSize]byte
-	input    [len(address{}) + wotsChains*n]byte
+	input    [len(address{}) + 8 + wotsChains*n]byte
 	chains   [wotsChains * n]byte
 	stack    [(forsHeight + 1) * n]byte
 	roots    [forsTrees * n]byte
@@ -116,9 +111,9 @@ func newState(pkSeed, skSeed []byte) *state {
 func (s *state) oneBlockAgrees(adrs *address, in []byte) bool {
 	var slow, fast [n]byte
 	s.oneBlock = false
-	s.thash(slow[:], adrs, in)
+	s.thash(slow[:], adrs, 0, 0, in)
 	s.oneBlock = true
-	s.thash(fast[:], adrs, in)
+	s.thash(fast[:], adrs, 0, 0, in)
 	return slow == fast
 }
 
@@ -135,8 +130,11 @@ func (s *state) wipe() {
 }
 
 // thash is the hash behind F, H, T and PRF. out may overlap the inputs.
-func (s *state) thash(out []byte, adrs *address, in ...[]byte) {
+// word1 and word2 finish the address.
+// They're passed separately because writing them into adrs right before it gets copied made every hash wait.
+func (s *state) thash(out []byte, adrs *address, word1, word2 uint32, in ...[]byte) {
 	input := append(s.input[:0], adrs[:]...)
+	input = binary.BigEndian.AppendUint64(input, uint64(word1)<<32|uint64(word2))
 	for _, b := range in {
 		// A fixed-size copy beats append here: signing gets 10% faster.
 		if len(b) == n {
@@ -165,40 +163,32 @@ func (s *state) thash(out []byte, adrs *address, in ...[]byte) {
 	copy(out, s.digest[:n])
 }
 
-func (s *state) prf(out []byte, base *address, typ byte, keyPair, word1, word2 uint32) {
-	var adrs address
-	adrs.setType(base, typ, keyPair)
-	adrs.setWords(word1, word2)
-	s.thash(out, &adrs, s.skSeed)
-}
-
-func (s *state) chain(node []byte, base *address, keyPair, chain, start, end uint32) {
-	var adrs address
-	adrs.setType(base, adrsWOTSHash, keyPair)
+func (s *state) chain(node []byte, adrs *address, chain, start, end uint32) {
 	for step := start; step < end; step++ {
-		adrs.setWords(chain, step)
-		s.thash(node, &adrs, node)
+		s.thash(node, adrs, chain, step, node)
 	}
 }
 
 // wotsPublicKey finishes the chains already in s.chains, starting from the given steps.
 func (s *state) wotsPublicKey(out []byte, base *address, keyPair uint32, positions *[wotsChains]uint32) {
-	for i := range uint32(wotsChains) {
-		s.chain(s.chains[i*n:][:n], base, keyPair, i, positions[i], wotsMax)
-	}
 	var adrs address
+	adrs.setType(base, adrsWOTSHash, keyPair)
+	for i := range uint32(wotsChains) {
+		s.chain(s.chains[i*n:][:n], &adrs, i, positions[i], wotsMax)
+	}
 	adrs.setType(base, adrsWOTSPK, keyPair)
-	s.thash(out, &adrs, s.chains[:])
+	s.thash(out, &adrs, 0, 0, s.chains[:])
 }
 
 // treeRoot computes the root of the FORS or XMSS tree that contains signedLeaf, and its authentication path if auth isn't nil.
 // FORS leaf indices include the tree number, so two FORS trees never share an address.
 func (s *state) treeRoot(root, auth []byte, base *address, keyPair, signedLeaf uint32, fors bool) {
-	var adrs address
+	var adrs, prfAdrs address
 	height := uint32(xmssHeight)
 	if fors {
 		height = forsHeight
 		adrs.setType(base, adrsFORSTree, keyPair)
+		prfAdrs.setType(base, adrsFORSPRF, keyPair)
 	} else {
 		adrs.setType(base, adrsTree, 0)
 	}
@@ -208,12 +198,12 @@ func (s *state) treeRoot(root, auth []byte, base *address, keyPair, signedLeaf u
 		index := firstLeaf + i
 		node := s.stack[top*n:][:n]
 		if fors {
-			s.prf(node, base, adrsFORSPRF, keyPair, 0, index)
-			adrs.setWords(0, index)
-			s.thash(node, &adrs, node)
+			s.thash(node, &prfAdrs, 0, index, s.skSeed)
+			s.thash(node, &adrs, 0, index, node)
 		} else {
+			prfAdrs.setType(base, adrsWOTSPRF, index)
 			for j := range uint32(wotsChains) {
-				s.prf(s.chains[j*n:][:n], base, adrsWOTSPRF, index, j, 0)
+				s.thash(s.chains[j*n:][:n], &prfAdrs, j, 0, s.skSeed)
 			}
 			var start [wotsChains]uint32
 			s.wotsPublicKey(node, base, index, &start)
@@ -229,8 +219,7 @@ func (s *state) treeRoot(root, auth []byte, base *address, keyPair, signedLeaf u
 			index >>= 1
 			top--
 			node = s.stack[top*n:][:n]
-			adrs.setWords(z+1, index)
-			s.thash(node, &adrs, s.stack[top*n:][:2*n])
+			s.thash(node, &adrs, z+1, index, s.stack[top*n:][:2*n])
 		}
 		top++
 	}
@@ -244,8 +233,7 @@ func (s *state) rootFromPath(node []byte, adrs *address, index uint32, auth []by
 			left, right = right, left
 		}
 		index >>= 1
-		adrs.setWords(z+1, index)
-		s.thash(node, adrs, left, right)
+		s.thash(node, adrs, z+1, index, left, right)
 	}
 }
 
@@ -352,27 +340,30 @@ func signOnce(sig, sk, msg, ctx, optRand []byte) {
 	clear(digest[:])
 	forsLeaves, tree, keyPair := selectKeys(r, pk, ctx, msg)
 
-	var adrs, rootsAdrs address
+	var adrs, prfAdrs, sub address
 	var node [n]byte
 	adrs.setLayerTree(0, tree)
+	prfAdrs.setType(&adrs, adrsFORSPRF, keyPair)
 	forsSig := sig[n:]
 	for i, leaf := range forsLeaves {
 		treeSig := forsSig[i*forsSigSize:][:forsSigSize]
-		s.prf(treeSig[:n], &adrs, adrsFORSPRF, keyPair, 0, leaf)
+		s.thash(treeSig[:n], &prfAdrs, 0, leaf, s.skSeed)
 		s.treeRoot(s.roots[i*n:][:n], treeSig[n:], &adrs, keyPair, leaf, true)
 	}
-	rootsAdrs.setType(&adrs, adrsFORSRoots, keyPair)
-	s.thash(node[:], &rootsAdrs, s.roots[:])
+	sub.setType(&adrs, adrsFORSRoots, keyPair)
+	s.thash(node[:], &sub, 0, 0, s.roots[:])
 
 	htSig := sig[n+forsTrees*forsSigSize:]
 	for layer := range layers {
 		layerSig := htSig[layer*xmssSigSize:][:xmssSigSize]
 		adrs.setLayerTree(layer, tree)
+		prfAdrs.setType(&adrs, adrsWOTSPRF, keyPair)
+		sub.setType(&adrs, adrsWOTSHash, keyPair)
 		digits := wotsDigits(node[:])
 		for i := range uint32(wotsChains) {
 			chain := layerSig[i*n:][:n]
-			s.prf(chain, &adrs, adrsWOTSPRF, keyPair, i, 0)
-			s.chain(chain, &adrs, keyPair, i, 0, digits[i])
+			s.thash(chain, &prfAdrs, i, 0, s.skSeed)
+			s.chain(chain, &sub, i, 0, digits[i])
 		}
 		s.treeRoot(node[:], layerSig[wotsChains*n:], &adrs, 0, keyPair, false)
 		keyPair = uint32(tree & xmssLeafMask)
@@ -398,12 +389,11 @@ func Verify(publicKey, msg, ctx, sig []byte) bool {
 	for i, leaf := range forsLeaves {
 		treeSig := forsSig[i*forsSigSize:][:forsSigSize]
 		root := s.roots[i*n:][:n]
-		sub.setWords(0, leaf)
-		s.thash(root, &sub, treeSig[:n])
+		s.thash(root, &sub, 0, leaf, treeSig[:n])
 		s.rootFromPath(root, &sub, leaf, treeSig[n:])
 	}
 	sub.setType(&adrs, adrsFORSRoots, keyPair)
-	s.thash(node[:], &sub, s.roots[:])
+	s.thash(node[:], &sub, 0, 0, s.roots[:])
 
 	htSig := sig[n+forsTrees*forsSigSize:]
 	for layer := range layers {
